@@ -9,13 +9,12 @@ actor across an exact continuation.
 """
 
 import asyncio
-import enum
 import logging
 from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Protocol, runtime_checkable
+from typing import Any, Awaitable
 from warnings import warn
 
 from frequenz.channels import Broadcast, Receiver, Sender, select
@@ -25,52 +24,11 @@ from frequenz.core.id import BaseId
 from frequenz.sdk.actor import Actor, BackgroundService
 from typing_extensions import deprecated
 
+from ._continuation import ContinuationCapable, _ContinuationOutcome
 from ._dispatch import Dispatch
 from ._merge_helpers import _other_running_dispatches
 
 _logger = logging.getLogger(__name__)
-
-
-class _ContinuationOutcome(enum.Enum):
-    """The result of trying to hand a dispatch over to a predecessor's actor."""
-
-    ACCEPTED = enum.auto()
-    """The actor adopted the new dispatch; it's now running under its identity."""
-
-    REFUSED = enum.auto()
-    """The actor explicitly declined; it keeps running under its own dispatch."""
-
-    UNKNOWN = enum.auto()
-    """`accept_continuation()` timed out or raised; the actor's state is unknown."""
-
-
-@runtime_checkable
-class ContinuationCapable(Protocol):
-    """An actor that can accept or refuse a continuation update.
-
-    `ActorDispatcher` only reuses a running actor for a new, unrelated
-    dispatch (see `continuation_predicate`) when the actor's class implements
-    this protocol. An actor that does not implement it is never reused: a
-    fresh actor is started for the new dispatch instead, exactly as if no
-    continuation had been attempted.
-    """
-
-    async def accept_continuation(self, update: "DispatchInfo") -> bool:
-        """Accept or refuse a continuation update.
-
-        If this returns `True`, the actor must already be acting on
-        `update.dispatch` as its new dispatch before returning.
-
-        Args:
-            update: The continuation update. `update.continuation_of` is the
-                dispatch id this actor is currently running under, and
-                `update.dispatch` is the new dispatch to adopt.
-
-        Returns:
-            `True` to accept `update` and adopt it as the current dispatch.
-            `False` to refuse; the caller then starts a separate, fresh actor
-                for the new dispatch and leaves this one running as before.
-        """
 
 
 class DispatchActorId(BaseId, str_prefix="DA"):
