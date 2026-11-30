@@ -15,3 +15,5 @@
 ## Bug Fixes
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+* Fixed actors being left running when the `ActorDispatcher` that started them is stopped. Nothing else could stop them, because the `ActorDispatcher` owns the channels they get their dispatch updates from. Each actor is stopped on its own, so one actor failing to stop cannot keep the others running, and such a failure is reported when the `ActorDispatcher` is stopped. Stopping an actor also finishes closing the channel it reads from when the `ActorDispatcher` is cancelled in the middle of it.

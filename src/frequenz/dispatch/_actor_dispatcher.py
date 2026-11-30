@@ -22,11 +22,12 @@ from frequenz.channels.timer import MonotonicTimer, SkipMissedAndDrift
 from frequenz.client.dispatch.types import DispatchId, TargetComponents
 from frequenz.core.id import BaseId
 from frequenz.sdk.actor import Actor, BackgroundService
-from typing_extensions import deprecated
+from typing_extensions import deprecated, override
 
 from ._continuation import ContinuationCapable, _ContinuationOutcome
 from ._dispatch import Dispatch
 from ._merge_helpers import _other_running_dispatches
+from ._stopping import stop_actors
 
 _logger = logging.getLogger(__name__)
 
@@ -451,10 +452,42 @@ class ActorDispatcher(
         time that happens, so it can't grow without bound.
         """
         self._merge_context: ActorDispatcher._MergeContext | None = None
+        self._stop_errors: list[Exception] = []
+        """The errors from stopping the actors, reported by `wait()`."""
 
     def start(self) -> None:
         """Start the background service."""
         self._tasks.add(asyncio.create_task(self._run()))
+
+    # The noqa is needed because pydoclint cannot tell that the exceptions of
+    # a caught `BaseExceptionGroup` are re-raised in a new one below.
+    @override
+    async def wait(self) -> None:  # noqa: DOC503
+        """Wait until this service is done, and report failed actor stops.
+
+        An actor that fails to stop cannot be reported while the service is
+        stopping, because raising there would replace the cancellation that
+        asked it to stop. The errors are kept and reported here instead, so
+        that they also reach a caller that only ever uses
+        [`stop()`][frequenz.sdk.actor.BackgroundService.stop].
+
+        Raises:
+            BaseExceptionGroup: If a task of this service failed, or if one of
+                its actors failed to stop. Cancellations are reported the way
+                the base class reports them.
+        """
+        errors: list[BaseException] = []
+
+        try:
+            await super().wait()
+        except BaseExceptionGroup as group:
+            errors += group.exceptions
+
+        errors += self._stop_errors
+        self._stop_errors.clear()
+
+        if errors:
+            raise BaseExceptionGroup(f"Error while stopping {self}", errors)
 
     def _set_merge_context(
         self,
@@ -679,8 +712,9 @@ class ActorDispatcher(
             predecessor: The predecessor actor-and-channel entry to stop.
         """
         del self._actors[predecessor_identity]
-        await predecessor.actor.stop("continuation outcome unknown")
-        await predecessor.channel.aclose()
+        self._stop_errors += await stop_actors(
+            [(predecessor.actor, predecessor.channel)], "continuation outcome unknown"
+        )
 
     async def _try_handover(
         self, dispatch: Dispatch
@@ -804,8 +838,9 @@ class ActorDispatcher(
         )
         if actor_and_channel is not None:
             _logger.info("Stopping actor for dispatch type %r", stopping_dispatch.type)
-            await actor_and_channel.actor.stop(msg)
-            await actor_and_channel.channel.aclose()
+            self._stop_errors += await stop_actors(
+                [(actor_and_channel.actor, actor_and_channel.channel)], msg
+            )
         elif identity in self._recently_continued:
             # A continuation handover already moved this identity's actor
             # elsewhere (see `_continue_actor`); its own stop arriving here
@@ -824,6 +859,27 @@ class ActorDispatcher(
 
     async def _run(self) -> None:
         """Run the background service."""
+        try:
+            await self._dispatch_loop()
+        finally:
+            # Nothing else can stop the actors this service started: it owns
+            # the channels they get their updates from. Every actor is
+            # stopped on its own, and the failures are kept for `wait()`
+            # instead of raised, so a failing actor can neither leave the
+            # others running nor replace the cancellation that asked this
+            # service to stop.
+            running = [
+                (pair.actor, pair.channel)
+                for status in self._actors.values()
+                if (pair := status.actor_and_channel) is not None
+            ]
+            self._actors.clear()
+            self._stop_errors += await stop_actors(
+                running, "The actor dispatcher was stopped"
+            )
+
+    async def _dispatch_loop(self) -> None:
+        """Handle dispatches until the running status receiver is closed."""
         async for selected in select(self._retry_timer_rx, self._dispatch_rx):
             if self._retry_timer_rx.triggered(selected):
                 failed_dispatches = [
