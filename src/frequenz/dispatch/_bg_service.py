@@ -10,7 +10,7 @@ import functools
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from heapq import heapify, heappop, heappush
@@ -271,17 +271,29 @@ class DispatchScheduler(BackgroundService):
         )
 
         # Streaming updates
-        with closing(
-            MonotonicTimer(
-                timedelta(seconds=100), SkipMissedAndResync(), auto_start=False
+        async with AsyncExitStack() as stack:
+            next_event_timer = stack.enter_context(
+                closing(
+                    MonotonicTimer(
+                        timedelta(seconds=100), SkipMissedAndResync(), auto_start=False
+                    )
+                )
             )
-        ) as next_event_timer:
+
             # Initial fetch
             await self._fetch(next_event_timer)
 
             # pylint: disable-next=protected-access
             streamer = self._client._get_stream(microgrid_id=self._microgrid_id)
+            # The client keeps the stream running until someone stops it, and
+            # disconnecting the client does not do that. So the service that
+            # asked for the stream has to stop it again, or its task keeps
+            # retrying the call forever after this service is gone.
+            stack.push_async_callback(streamer.stop)
             stream = streamer.new_receiver(include_events=True)
+            # Closed before the stream is stopped, so it is not left reading
+            # from a channel that is being closed under it.
+            stack.callback(stream.close)
 
             # We track stream start events linked to retries to avoid re-fetching
             # dispatches that were already retrieved during an initial stream start.

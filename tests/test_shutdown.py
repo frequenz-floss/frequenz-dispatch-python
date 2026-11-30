@@ -4,11 +4,12 @@
 """Tests that stopping the dispatcher cleans everything it started up again."""
 
 import asyncio
+import gc
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import async_solipsism
@@ -26,6 +27,7 @@ from typing_extensions import override
 
 from frequenz.dispatch import ActorDispatcher, Dispatch, Dispatcher, DispatchInfo
 from frequenz.dispatch._actor_dispatcher import DispatchActorId
+from frequenz.dispatch._bg_service import DispatchScheduler
 from frequenz.dispatch._stopping import cancel_service, stop_actors
 
 _TIMEOUT = 30.0
@@ -642,3 +644,52 @@ async def test_wait_cancelled_during_cleanup_keeps_the_original_error() -> None:
         )
 
         assert actors[0].is_running is False
+
+
+async def test_stopping_scheduler_stops_the_dispatch_stream() -> None:
+    """Test that stopping the scheduler also stops the stream it started."""
+    reported: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, context: reported.append(context)
+    )
+
+    microgrid_id = MicrogridId(1)
+    client = FakeClient()
+
+    # Created before the scheduler starts, so that the receiver the scheduler
+    # takes from it can be recorded. The scheduler gets this very same stream.
+    # pylint: disable-next=protected-access
+    streamer = client._get_stream(microgrid_id=microgrid_id)
+    receivers: list[Receiver[Any]] = []
+    new_receiver = streamer.new_receiver
+
+    def recording_new_receiver(**kwargs: Any) -> Receiver[Any]:
+        receiver = new_receiver(**kwargs)
+        receivers.append(receiver)
+        return receiver
+
+    setattr(streamer, "new_receiver", recording_new_receiver)
+
+    service = DispatchScheduler(microgrid_id=microgrid_id, client=client)
+    service.start()
+    await service.wait_for_initialization()
+    await asyncio.sleep(1)
+
+    assert streamer.is_running is True
+    assert len(receivers) == 1
+
+    await asyncio.wait_for(service.stop(), timeout=_TIMEOUT)
+
+    assert streamer.is_running is False
+
+    # The receiver has to be closed too, or it is left reading from a channel
+    # that was closed under it, which leaves its own tasks behind.
+    # pylint: disable-next=protected-access
+    assert receivers[0]._pending == set()
+
+    # Anything the shutdown left behind shows up as a task whose exception was
+    # never retrieved, so make sure nothing was reported.
+    del receivers[:]
+    gc.collect()
+    await asyncio.sleep(1)
+    assert not reported, f"The shutdown left something behind: {reported}"
