@@ -9,11 +9,14 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import cast
+from unittest.mock import patch
 
 import async_solipsism
 import pytest
 from frequenz.channels import Broadcast, Receiver, Sender
+from frequenz.client.common.microgrid import MicrogridId
 from frequenz.client.dispatch.recurrence import RecurrenceRule
+from frequenz.client.dispatch.test.client import FakeClient
 from frequenz.client.dispatch.test.generator import DispatchGenerator
 from frequenz.client.dispatch.types import Dispatch as BaseDispatch
 from frequenz.client.dispatch.types import DispatchId
@@ -21,7 +24,7 @@ from frequenz.sdk.actor import Actor
 from pytest import fixture
 from typing_extensions import override
 
-from frequenz.dispatch import ActorDispatcher, Dispatch, DispatchInfo
+from frequenz.dispatch import ActorDispatcher, Dispatch, Dispatcher, DispatchInfo
 from frequenz.dispatch._actor_dispatcher import DispatchActorId
 from frequenz.dispatch._stopping import cancel_service, stop_actors
 
@@ -216,6 +219,39 @@ async def _running_actor_dispatcher(
     return service, sender
 
 
+class _FakeDispatchClient(FakeClient):
+    """A fake client that accepts the arguments the dispatcher passes."""
+
+    # pylint: disable=too-many-arguments,unused-argument
+    def __init__(
+        self,
+        *,
+        server_url: str,
+        auth_key: str | None = None,
+        key: str | None = None,
+        sign_secret: str | None = None,
+        call_timeout: timedelta,
+        stream_timeout: timedelta,
+    ) -> None:
+        """Initialize the fake client.
+
+        Args:
+            server_url: The server URL, only checked to be set.
+            auth_key: The authentication key, only checked to be set.
+            key: The deprecated key, ignored.
+            sign_secret: The signing secret, ignored.
+            call_timeout: The call timeout, only checked to be set.
+            stream_timeout: The stream timeout, only checked to be set.
+        """
+        assert server_url
+        assert auth_key or key
+        assert call_timeout
+        assert stream_timeout
+        super().__init__()
+
+    # pylint: enable=too-many-arguments,unused-argument
+
+
 async def test_stopping_actor_dispatcher_stops_its_actors() -> None:
     """Test that stopping the actor dispatcher stops the actors it started."""
     actors: list[Actor] = []
@@ -368,3 +404,241 @@ async def test_stopping_an_actor_whose_cleanup_fails_does_not_restart_it() -> No
         )
 
     assert restarted is False
+
+
+async def test_stop_without_stop_managing_does_not_hang() -> None:
+    """Test that the dispatcher stops when a type is still being managed."""
+    with patch("frequenz.dispatch._dispatcher.DispatchApiClient", _FakeDispatchClient):
+        dispatcher = Dispatcher(
+            microgrid_id=MicrogridId(1),
+            server_url="grpc://test-url",
+            auth_key="test-key",
+        )
+        client = cast(FakeClient, dispatcher.client)
+        client.set_dispatches(
+            MicrogridId(1), [_started_dispatch(DispatchGenerator(), "SHUTDOWN_TEST")]
+        )
+
+        actors: list[Actor] = []
+        dispatcher.start()
+        await dispatcher.wait_for_initialization()
+
+        await dispatcher.start_managing(
+            dispatch_type="SHUTDOWN_TEST",
+            actor_factory=_recording_factory(actors),
+        )
+        await asyncio.sleep(1)
+
+        assert len(actors) == 1
+        assert actors[0].is_running is True
+
+        # No stop_managing() call here on purpose: stopping the dispatcher has
+        # to work on its own.
+        await asyncio.wait_for(dispatcher.stop(), timeout=_TIMEOUT)
+
+        assert dispatcher.is_managed("SHUTDOWN_TEST") is False
+        assert actors[0].is_running is False
+
+        # Waiting for a dispatcher that was stopped has to return right away.
+        await asyncio.wait_for(dispatcher.wait(), timeout=_TIMEOUT)
+
+
+async def test_dispatcher_stops_every_managed_type_even_if_one_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test that one managed type failing to stop does not keep another one."""
+    with patch("frequenz.dispatch._dispatcher.DispatchApiClient", _FakeDispatchClient):
+        dispatcher = Dispatcher(
+            microgrid_id=MicrogridId(1),
+            server_url="grpc://test-url",
+            auth_key="test-key",
+        )
+        generator = DispatchGenerator()
+        cast(FakeClient, dispatcher.client).set_dispatches(
+            MicrogridId(1),
+            [
+                _started_dispatch(generator, "FAILING_TYPE", 1),
+                _started_dispatch(generator, "HEALTHY_TYPE", 2),
+            ],
+        )
+
+        actors: list[Actor] = []
+        dispatcher.start()
+        await dispatcher.wait_for_initialization()
+
+        for dispatch_type in ("FAILING_TYPE", "HEALTHY_TYPE"):
+            await dispatcher.start_managing(
+                dispatch_type=dispatch_type,
+                actor_factory=_recording_factory(actors),
+            )
+        await asyncio.sleep(1)
+
+        assert len(actors) == 2
+
+        # pylint: disable-next=protected-access
+        failing = dispatcher._actor_dispatchers["FAILING_TYPE"]
+        failing_task = next(iter(failing.tasks))
+
+        async def failing_stop(msg: str | None = None) -> None:
+            raise RuntimeError("Stopping this managed type fails on purpose")
+
+        # Both, so that the test keeps failing the type however the dispatcher
+        # stops it. The log check below catches it if neither is used.
+        setattr(failing, "stop", failing_stop)
+        setattr(failing, "wait", failing_stop)
+
+        await asyncio.wait_for(dispatcher.stop(), timeout=_TIMEOUT)
+
+        assert actors[1].is_running is False
+        assert dispatcher.is_managed("FAILING_TYPE") is False
+        assert dispatcher.is_managed("HEALTHY_TYPE") is False
+        assert "Failed to stop the managed dispatch type 'FAILING_TYPE'" in caplog.text
+
+        # The failing type was left behind, so wait for its cancelled task.
+        await asyncio.wait_for(
+            asyncio.gather(failing_task, return_exceptions=True), timeout=_TIMEOUT
+        )
+
+
+async def test_stop_managing_waits_for_a_stop_already_running() -> None:
+    """Test that stop_managing does not interrupt a stop already running."""
+    with patch("frequenz.dispatch._dispatcher.DispatchApiClient", _FakeDispatchClient):
+        dispatcher = Dispatcher(
+            microgrid_id=MicrogridId(1),
+            server_url="grpc://test-url",
+            auth_key="test-key",
+        )
+        generator = DispatchGenerator()
+        cast(FakeClient, dispatcher.client).set_dispatches(
+            MicrogridId(1),
+            [
+                _started_dispatch(generator, "SHUTDOWN_TEST", 1),
+                _started_dispatch(generator, "SHUTDOWN_TEST", 2),
+            ],
+        )
+
+        actors: list[Actor] = []
+        dispatcher.start()
+        await dispatcher.wait_for_initialization()
+
+        await dispatcher.start_managing(
+            dispatch_type="SHUTDOWN_TEST",
+            actor_factory=_recording_factory(actors),
+        )
+        await asyncio.sleep(1)
+
+        assert len(actors) == 2
+        assert [actor.is_running for actor in actors] == [True, True]
+
+        # Asking to stop starts stopping the first actor, which takes a while.
+        dispatcher.cancel()
+        await asyncio.sleep(2)
+        assert [actor.is_running for actor in actors] == [True, True]
+
+        await asyncio.wait_for(
+            dispatcher.stop_managing("SHUTDOWN_TEST"), timeout=_TIMEOUT
+        )
+
+        assert [actor.is_running for actor in actors] == [False, False]
+
+        # The type is gone from the dispatcher now, so a later stop can no
+        # longer reach its actors. They have to be stopped already.
+        await asyncio.wait_for(dispatcher.stop(), timeout=_TIMEOUT)
+
+        assert [actor.is_running for actor in actors] == [False, False]
+
+
+async def test_stop_after_cancel_still_stops_the_actors() -> None:
+    """Test that stopping after a cancel does not interrupt the cancel."""
+    with patch("frequenz.dispatch._dispatcher.DispatchApiClient", _FakeDispatchClient):
+        dispatcher = Dispatcher(
+            microgrid_id=MicrogridId(1),
+            server_url="grpc://test-url",
+            auth_key="test-key",
+        )
+        generator = DispatchGenerator()
+        cast(FakeClient, dispatcher.client).set_dispatches(
+            MicrogridId(1),
+            [
+                _started_dispatch(generator, "SHUTDOWN_TEST", 1),
+                _started_dispatch(generator, "SHUTDOWN_TEST", 2),
+            ],
+        )
+
+        actors: list[Actor] = []
+        dispatcher.start()
+        await dispatcher.wait_for_initialization()
+
+        await dispatcher.start_managing(
+            dispatch_type="SHUTDOWN_TEST",
+            actor_factory=_recording_factory(actors),
+        )
+        await asyncio.sleep(1)
+
+        assert [actor.is_running for actor in actors] == [True, True]
+
+        # Asking to stop starts stopping the first actor, which takes a while.
+        dispatcher.cancel()
+        await asyncio.sleep(2)
+
+        # `stop()` asks again, and that must not interrupt the first ask.
+        await asyncio.wait_for(dispatcher.stop(), timeout=_TIMEOUT)
+
+        assert [actor.is_running for actor in actors] == [False, False]
+
+
+async def test_wait_cancelled_during_cleanup_keeps_the_original_error() -> None:
+    """Test that a cancelled wait still carries the error it was stopping for."""
+    with patch("frequenz.dispatch._dispatcher.DispatchApiClient", _FakeDispatchClient):
+        dispatcher = Dispatcher(
+            microgrid_id=MicrogridId(1),
+            server_url="grpc://test-url",
+            auth_key="test-key",
+        )
+        cast(FakeClient, dispatcher.client).set_dispatches(
+            MicrogridId(1), [_started_dispatch(DispatchGenerator(), "SHUTDOWN_TEST")]
+        )
+
+        actors: list[Actor] = []
+        dispatcher.start()
+        await dispatcher.wait_for_initialization()
+
+        await dispatcher.start_managing(
+            dispatch_type="SHUTDOWN_TEST",
+            actor_factory=_recording_factory(actors),
+        )
+        await asyncio.sleep(1)
+
+        original = RuntimeError("The local dispatch service failed")
+
+        async def failing_wait() -> None:
+            raise original
+
+        # pylint: disable-next=protected-access
+        instance = dispatcher._actor_dispatchers["SHUTDOWN_TEST"]
+        instance_task = next(iter(instance.tasks))
+        # pylint: disable-next=protected-access
+        setattr(dispatcher._bg_service, "wait", failing_wait)
+        dispatcher.cancel()
+
+        waiting = asyncio.create_task(dispatcher.wait())
+        await asyncio.sleep(1)
+
+        # The cleanup is stopping the actor now, which takes a while.
+        assert waiting.done() is False
+        assert actors[0].is_running is True
+
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await waiting
+
+        assert cancelled.value.__context__ is original
+
+        # pylint: disable-next=protected-access
+        delattr(dispatcher._bg_service, "wait")
+        await asyncio.wait_for(dispatcher.stop(), timeout=_TIMEOUT)
+        await asyncio.wait_for(
+            asyncio.gather(instance_task, return_exceptions=True), timeout=_TIMEOUT
+        )
+
+        assert actors[0].is_running is False
