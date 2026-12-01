@@ -10,6 +10,7 @@ import logging
 import warnings
 from asyncio import Event
 from datetime import timedelta
+from functools import partial
 from typing import Awaitable, Callable, Self
 
 from frequenz.channels import Receiver
@@ -22,6 +23,7 @@ from ._actor_dispatcher import ActorDispatcher, DispatchActorId, DispatchInfo
 from ._bg_service import DispatchScheduler, MergeStrategy
 from ._dispatch import Dispatch
 from ._event import DispatchEvent
+from ._stopping import cancel_service, stop_all, stop_service
 
 _logger = logging.getLogger(__name__)
 
@@ -276,14 +278,64 @@ class Dispatcher(BackgroundService):
         """Whether the local dispatch service is running."""
         return self._bg_service.is_running
 
+    # The noqa is needed because pydoclint counts the bare `raise` below, which
+    # only re-raises what we caught, as raising `BaseException`.
     @override
-    async def wait(self) -> None:
-        """Wait until all actor dispatches are stopped and client is disconnected."""
+    async def wait(self) -> None:  # noqa: DOC503
+        """Wait until all actor dispatches are stopped and client is disconnected.
+
+        The managed dispatch types are stopped before this returns, and that
+        takes as long as their actors take to stop. Cancelling this wait does
+        not abandon that: the types still left are stopped, and the
+        cancellation is raised afterwards. The caller then sees the
+        cancellation and not whatever error was already on its way out, which
+        is attached to it as its `__context__`. Waiting ends in a cancellation
+        because the caller asked for it, so that is left as it is.
+
+        Raises:
+            BaseExceptionGroup: If the local dispatch service failed, or if
+                stopping a managed dispatch type failed.
+        """
         if self._disconnecting_future is not None:
             await self._disconnecting_future
 
-        await asyncio.gather(self._bg_service.wait(), self._empty_event.wait())
+        try:
+            await asyncio.gather(self._bg_service.wait(), self._empty_event.wait())
+        except BaseException:
+            # The failures are logged. They must not replace the error that
+            # is already on its way out, which is normally the cancellation
+            # that asked us to stop.
+            await self._stop_managed_types()
+            raise
+
+        if errors := await self._stop_managed_types():
+            raise BaseExceptionGroup(
+                "Error while stopping the managed dispatch types", errors
+            )
+
+    async def _stop_managed_types(self) -> list[Exception]:
+        """Stop every managed dispatch type and forget all of them.
+
+        `cancel()` only asks the managed dispatchers to stop, and
+        `stop_managing()` was maybe never called for them at all. Stopping
+        them here also makes sure the actors they started are stopped before
+        `wait()` returns. Every type is stopped on its own, so one failing
+        type cannot leave another one running.
+
+        Returns:
+            The errors raised while stopping, in order, already logged.
+        """
+        managed = list(self._actor_dispatchers.items())
         self._actor_dispatchers.clear()
+        return await stop_all(
+            (
+                (
+                    f"the managed dispatch type {dispatch_type!r}",
+                    partial(stop_service, instance, "The dispatcher was stopped"),
+                )
+                for dispatch_type, instance in managed
+            )
+        )
 
     def cancel(self, msg: str | None = None) -> None:
         """Stop the local dispatch service and initiate client disconnection.
@@ -291,10 +343,16 @@ class Dispatcher(BackgroundService):
         Args:
             msg: An optional message to include in the cancellation.
         """
-        self._bg_service.cancel(msg)
+        cancel_service(self._bg_service, msg)
 
-        for instance in self._actor_dispatchers.values():
-            instance.cancel()
+        for instance in list(self._actor_dispatchers.values()):
+            cancel_service(instance)
+
+        # `wait()` blocks on this event until every managed dispatch type was
+        # stopped with `stop_managing()`. We just cancelled all of them, so
+        # there is nothing left to wait for and `wait()` must not block on it
+        # any more. Without this, waiting after a stop blocks forever.
+        self._empty_event.set()
 
         # Initiate client disconnection asynchronously
         self._disconnecting_future = asyncio.ensure_future(self._client.disconnect())
@@ -413,15 +471,21 @@ class Dispatcher(BackgroundService):
         self._actor_dispatchers[dispatch_type] = dispatcher
         dispatcher.start()
 
-    async def stop_managing(self, dispatch_type: str) -> None:
+    # The noqa is needed because pydoclint cannot see what `stop_service`
+    # raises through the call.
+    async def stop_managing(self, dispatch_type: str) -> None:  # noqa: DOC502
         """Stop managing actors for a given dispatch type.
 
         Args:
             dispatch_type: The type of the dispatch to stop managing.
+
+        Raises:
+            BaseExceptionGroup: If the actor dispatcher for this type failed,
+                or if one of its actors failed to stop.
         """
         dispatcher = self._actor_dispatchers.pop(dispatch_type, None)
         if dispatcher is not None:
-            await dispatcher.stop()
+            await stop_service(dispatcher, f"Stopped managing {dispatch_type!r}")
 
         if not self._actor_dispatchers:
             self._empty_event.set()

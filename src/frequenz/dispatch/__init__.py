@@ -16,9 +16,9 @@ A small overview of the most important classes in this module:
 
 """
 
-from ._actor_dispatcher import ActorDispatcher, ContinuationCapable, DispatchInfo
+from ._actor_dispatcher import ActorDispatcher, DispatchInfo
 from ._bg_service import MergeStrategy
-from ._continuation import is_exact_continuation
+from ._continuation import ContinuationCapable, is_exact_continuation
 from ._dispatch import Dispatch
 from ._dispatcher import Dispatcher
 from ._event import Created, Deleted, DispatchEvent, Updated

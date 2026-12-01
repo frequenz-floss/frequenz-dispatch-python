@@ -21,6 +21,9 @@ and a worked example.
 
 from __future__ import annotations
 
+import enum
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
 from frequenz.client.dispatch.types import (
     BatteryType,
     EvChargerType,
@@ -30,6 +33,51 @@ from frequenz.client.dispatch.types import (
 )
 
 from ._dispatch import Dispatch
+
+if TYPE_CHECKING:
+    from ._actor_dispatcher import DispatchInfo
+
+
+class _ContinuationOutcome(enum.Enum):
+    """The result of trying to hand a dispatch over to a predecessor's actor."""
+
+    ACCEPTED = enum.auto()
+    """The actor adopted the new dispatch; it's now running under its identity."""
+
+    REFUSED = enum.auto()
+    """The actor explicitly declined; it keeps running under its own dispatch."""
+
+    UNKNOWN = enum.auto()
+    """`accept_continuation()` timed out or raised; the actor's state is unknown."""
+
+
+@runtime_checkable
+class ContinuationCapable(Protocol):
+    """An actor that can accept or refuse a continuation update.
+
+    `ActorDispatcher` only reuses a running actor for a new, unrelated
+    dispatch (see `continuation_predicate`) when the actor's class implements
+    this protocol. An actor that does not implement it is never reused: a
+    fresh actor is started for the new dispatch instead, exactly as if no
+    continuation had been attempted.
+    """
+
+    async def accept_continuation(self, update: "DispatchInfo") -> bool:
+        """Accept or refuse a continuation update.
+
+        If this returns `True`, the actor must already be acting on
+        `update.dispatch` as its new dispatch before returning.
+
+        Args:
+            update: The continuation update. `update.continuation_of` is the
+                dispatch id this actor is currently running under, and
+                `update.dispatch` is the new dispatch to adopt.
+
+        Returns:
+            `True` to accept `update` and adopt it as the current dispatch.
+            `False` to refuse; the caller then starts a separate, fresh actor
+                for the new dispatch and leaves this one running as before.
+        """
 
 
 def _canonical_target(target: object) -> frozenset[tuple[object, ...]]:
