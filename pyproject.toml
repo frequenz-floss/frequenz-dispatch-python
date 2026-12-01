@@ -78,7 +78,7 @@ dev-mypy = [
   "mypy == 2.4.1",
   # This dependency introduces breaking changes in patch releases
   "grpc-stubs == 1.53.0.6",
-  "types-Markdown == 3.11.3.20261108",
+  "types-Markdown == 3.11.3.20261122",
   # For checking the noxfile, docs/ script, and tests
   "frequenz-dispatch[dev-mkdocs,dev-noxfile,dev-pytest]",
 ]
