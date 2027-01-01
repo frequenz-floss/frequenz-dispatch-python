@@ -61,9 +61,9 @@ dev-flake8 = [
   "pydoclint == 0.12.1",
   "pydocstyle == 6.3.0",
 ]
-dev-formatting = ["black == 26.10.1", "isort == 9.0.2"]
+dev-formatting = ["black == 26.12.0", "isort == 9.0.2"]
 dev-mkdocs = [
-  "black == 26.10.1",
+  "black == 26.12.0",
   "Markdown==3.11.5",
   "mike == 2.2.0",
   "mkdocs-gen-files == 0.6.1",
@@ -75,7 +75,7 @@ dev-mkdocs = [
   "frequenz-repo-config[lib] == 0.19.0",
 ]
 dev-mypy = [
-  "mypy == 2.4.1",
+  "mypy == 2.5.0",
   # This dependency introduces breaking changes in patch releases
   "grpc-stubs == 1.53.0.6",
   "types-Markdown == 3.11.4.20261223",
@@ -83,18 +83,18 @@ dev-mypy = [
   "frequenz-dispatch[dev-mkdocs,dev-noxfile,dev-pytest]",
 ]
 dev-noxfile = [
-  "uv == 0.13.10",
-  "nox == 2026.10.20",
+  "uv == 0.14.0",
+  "nox == 2026.12.24",
   "frequenz-repo-config[lib] == 0.19.0",
 ]
 dev-pylint = [
-  "pylint == 4.1.4",
+  "pylint == 4.2.1",
   # For checking the noxfile, docs/ script, and tests
   "frequenz-dispatch[dev-mkdocs,dev-noxfile,dev-pytest]",
 ]
 dev-pytest = [
   "pytest == 9.2.0",
-  "pylint == 4.1.4", # We need this to check for the examples
+  "pylint == 4.2.1", # We need this to check for the examples
   "frequenz-repo-config[extra-lint-examples] == 0.19.0",
   "pytest-mock == 3.17.0",
   "pytest-asyncio == 1.5.0",
